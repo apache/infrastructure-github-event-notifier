@@ -30,6 +30,7 @@ import time
 import typing
 import requests
 import asyncio
+import urllib.parse
 
 
 print = asfpy.syslog.Printer(identity="github-event-notifier")
@@ -333,11 +334,17 @@ class Notifier:
     def jira_remote_link(self, ticket, url, prno):
         """Post JIRA remote link to GitHub PR/Issue"""
         urlid = url.split("#")[0]  # Crop out anchor
+        parsed = urllib.parse.urlparse(urlid)
+        path_parts = parsed.path.strip("/").split("/")
+        if parsed.netloc and len(path_parts) >= 2 and path_parts[0] and path_parts[1]:
+            title = f"GitHub Pull Request {path_parts[0]}/{path_parts[1]}#{prno}"
+        else:
+            title = f"GitHub Pull Request #{prno}"
         data = {
             "globalId": "github=%s" % urlid,
             "object": {
                 "url": urlid,
-                "title": "GitHub Pull Request #%s" % prno,
+                "title": title,
                 "icon": {"url16x16": "https://github.com/favicon.ico"},
             },
         }
