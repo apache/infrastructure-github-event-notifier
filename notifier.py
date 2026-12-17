@@ -30,6 +30,7 @@ import time
 import typing
 import requests
 import asyncio
+import socket
 
 
 print = asfpy.syslog.Printer(identity="github-event-notifier")
@@ -40,6 +41,7 @@ SEND_EMAIL = True
 RE_PROJECT = re.compile(r"(?:incubator-)?([^-]+)")
 RE_JIRA_TICKET = re.compile(r"\b([A-Z0-9]+-\d+)\b")
 DEFAULT_DIFF_WAIT = 10
+FQDN = socket.getfqdn()  # Sent as X-Git-Host, like git-multimail does for gitbox commit emails
 DEBUG = False
 DIFF_COMMENT_BLURB = """
 ##########
@@ -70,6 +72,45 @@ def is_bot(userid: str):
         #Update bot set with all non-empty lines
         known_robots.update([bot for bot in bots_from_file if bot])
     return userid in known_robots
+
+
+def event_category(action: str):
+    """Classifies a GitHub action as a ticket status change or a comment, as used in notifications.yaml schemes"""
+    if action in ("comment", "diffcomment", "diffcomment_collated", "edited", "deleted", "created"):
+        return "comment"
+    if action in ("open", "close", "merge"):
+        return "status"
+    return "unknown"
+
+
+# Human friendly names for the X-GitHub-Action header
+HEADER_ACTION_NAMES = {
+    "created": "comment",
+    "diffcomment_collated": "diffcomment",
+}
+
+
+def filter_headers(repository: str, user: str, action: str, category: str, issue_id):
+    """Returns email headers mailing list subscribers can filter on.
+    X-Git-Repo, X-GitHub-ID, X-Git-Host and X-Git-NotificationType mirror the headers of gitbox commit emails."""
+    issue_type = category == "issue" and "issues" or "pullrequests"
+    headers = {
+        "X-Git-Host": FQDN,
+        "X-Git-Repo": repository,
+        "X-GitHub-ID": user,
+        "X-Git-NotificationType": f"{issue_type}_{event_category(action)}",
+        "X-GitHub-Type": category,
+        "X-GitHub-Action": HEADER_ACTION_NAMES.get(action, action),
+        "X-GitHub-Number": issue_id,
+        "X-GitHub-Bot": bool(user) and is_bot(user) and "yes" or "no",
+        "Auto-Submitted": "auto-generated",
+    }
+    # Skip missing values, and any value asfpy.messaging.mail() would refuse (it raises on line breaks)
+    return {
+        key: str(value)
+        for key, value in headers.items()
+        if value not in (None, "") and not any(c in str(value) for c in "\r\n\x00")
+    }
 
 
 class DiffComments:
@@ -173,12 +214,6 @@ class Notifier:
                 github_issue_type = itype == "issue" and "issues" or "pullrequests"
 
                 # Work out the type of event (ticket status change, or comment)
-                event_category = "unknown"
-                if action in ("comment", "diffcomment", "diffcomment_collated", "edited", "deleted", "created"):
-                    event_category = "comment"
-                elif action in ("open", "close", "merge"):
-                    event_category = "status"
-
                 # Order of preference for scheme (most specific -> least specific)
                 # Special rules that are only valid for bots like dependabot
                 rule_order_bots = (
@@ -193,7 +228,7 @@ class Notifier:
 
                 rule_dict = {
                     "issue_type": github_issue_type,
-                    "event_category": event_category,
+                    "event_category": event_category(action),
                     "userid": userid.replace("[bot]", ""),  # Only bot rules use this, so the bot tag is implied anyway.
                 }
 
@@ -281,13 +316,13 @@ class Notifier:
             except (KeyError, ValueError) as e:  # Template breakage can happen, ignore
                 print(e)
                 return
-            msg_headers = {}
+            msg_headers = filter_headers(repository, user, action, category, issue_id)
             msgid = "<%s-%s@gitbox.apache.org>" % (node_id, str(uuid.uuid4()))
             msgid_OP = "<%s@gitbox.apache.org>" % node_id
             if action == "open" and not payload.get("changes"):  # NB: If payload has a 'changes' element that is not None, it is NOT a new PR!
                 msgid = msgid_OP  # This is the first email, make a deterministic message id
             else:
-                msg_headers = {"In-Reply-To": msgid_OP}  # Thread from the first PR/issue email
+                msg_headers["In-Reply-To"] = msgid_OP  # Thread from the first PR/issue email
             print(subject_line)
             # print(msgid)
             # print(msg_headers)
